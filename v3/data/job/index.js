@@ -17,7 +17,7 @@
     Homepage: https://webextension.org/listing/hls-downloader.html
 */
 
-/* global parse, MyGet, network, extract, helper, addEntries */
+/* global parse, MyGet, network, extract, helper, addEntries, resumeDownload, m3u8Parser */
 
 const args = new URLSearchParams(location.search);
 
@@ -115,7 +115,7 @@ const error = e => {
   document.body.dataset.mode = 'error';
 };
 
-const download = async (segments, file, codec = '') => {
+const download = async (segments, file, codec = '', sourceEntry) => {
   document.body.dataset.mode = 'download';
   progress.value = 0;
 
@@ -221,14 +221,141 @@ ${timingObjects.map(([id, a]) => {
     'thread-timeout': MyGet.OPTIONS['thread-timeout']
   }));
 
-  // instead of breaking, let the user retry
-  myGet.options['error-handler'] = (e, source, href) => {
+  const sourcePage = args.get('href');
+  if (tabId && sourceEntry && /^https?:/.test(sourceEntry.url) && /^https?:/.test(sourcePage)) {
+    let refresh;
+    const lookups = new Map();
+    const blocked = await network.blocked();
+    const samePath = (candidate, original) => {
+      try {
+        const a = new URL(candidate);
+        const b = new URL(original);
+        return a.origin === b.origin && a.pathname === b.pathname && !a.username && !a.password &&
+          !blocked({host: sourcePage, stream: a.href}).value;
+      }
+      catch (e) {
+        return false;
+      }
+    };
+    const readEntries = async () => {
+      const lists = await Promise.all([
+        extract.storage(tabId),
+        extract.performance(tabId),
+        extract.player(tabId)
+      ]);
+      return lists.flat().sort((a, b) => (b.timeStamp || 0) - (a.timeStamp || 0));
+    };
+    const refreshTab = async () => {
+      const tab = await chrome.tabs.get(tabId);
+      if (tab.url === sourcePage && !myGet.controller.signal.aborted) {
+        await chrome.tabs.reload(tabId);
+        return Date.now() + 10000;
+      }
+    };
+
+    const findRefreshedURL = async (href, segment) => {
+      const find = async entries => {
+        const match = entries.find(entry => entry.url !== href && samePath(entry.url, href));
+        if (match) {
+          return match.url;
+        }
+        if (!segment?.base || segment.key) {
+          return;
+        }
+        const readPlaylist = async url => {
+          const response = await fetch(url, {
+            credentials: 'include',
+            cache: 'no-store',
+            signal: myGet.controller.signal
+          });
+          if (!response.ok) {
+            return;
+          }
+          const manifest = await response.text();
+          if (!manifest.startsWith('#EXTM3U')) {
+            return;
+          }
+          const parser = new m3u8Parser.Parser();
+          parser.push(manifest);
+          parser.end();
+          return {manifest: parser.manifest, base: response.url};
+        };
+        const selected = entries.find(entry => samePath(entry.url, segment.base));
+        let playlist;
+        if (selected) {
+          playlist = await readPlaylist(selected.url);
+        }
+        else if (!samePath(sourceEntry.url, segment.base)) {
+          const root = entries.find(entry => samePath(entry.url, sourceEntry.url));
+          if (root) {
+            const master = await readPlaylist(root.url);
+            const variants = (master?.manifest.playlists || []).map(variant =>
+              myGet.link({...variant, base: master.base})
+            ).filter(url => samePath(url, segment.base));
+            if (variants.length === 1) {
+              playlist = await readPlaylist(variants[0]);
+            }
+          }
+        }
+        if (playlist) {
+          for (const item of playlist.manifest.segments || []) {
+            for (const media of [item, item.map].filter(Boolean)) {
+              const candidate = myGet.link({...media, base: playlist.base});
+              if (candidate !== href && samePath(candidate, href)) {
+                return candidate;
+              }
+            }
+          }
+        }
+      };
+
+      const observed = await find(await readEntries());
+      if (observed) {
+        return observed;
+      }
+      const deadline = await (refresh ??= refreshTab());
+      while (Date.now() < deadline && !myGet.controller.signal.aborted) {
+        const tab = await chrome.tabs.get(tabId);
+        if (tab.url !== sourcePage) {
+          return;
+        }
+        if (tab.status === 'complete') {
+          const candidate = await find(await readEntries());
+          if (candidate) {
+            return candidate;
+          }
+        }
+        await new Promise(resolve => setTimeout(resolve, 500));
+      }
+    };
+    myGet.options['refresh-url'] = (href, segment) => {
+      if (!lookups.has(href)) {
+        lookups.set(href, findRefreshedURL(href, segment).catch(error => {
+          console.info('Could not find a refreshed media URL', error);
+        }));
+      }
+      return lookups.get(href);
+    };
+  }
+
+  // Let the user confirm a replacement when automatic verification cannot complete.
+  const pendingPrompts = new Map();
+  let previousPrompt = Promise.resolve();
+  const confirmRetry = async (e, source, href, segment) => {
+    if (myGet.controller.signal.aborted) {
+      return;
+    }
+    const refreshed = e.message === 'STATUS_403' && href &&
+      await myGet.options['refresh-url']?.(href, segment);
+    const instructions = refreshed ?
+      'A fresh URL was found in the original tab. Check that it is the same media, then click Retry.' :
+      'Use the box below to update the URL';
     return self.prompt(`Connection to the server is broken (${source} -> ${e.message})!
 
-Use the box below to update the URL`, {
+${instructions}`, {
       ok: 'Retry',
       no: 'Cancel',
-      value: href
+      value: refreshed || href || ''
     }, true).then(v => {
       if (v) {
         try {
@@ -240,6 +367,15 @@ Use the box below to update the URL`, {
         }
       }
     });
+  };
+
+  myGet.options['error-handler'] = (e, source, href, segment) => {
+    if (!pendingPrompts.has(href)) {
+      const result = previousPrompt.then(() => confirmRetry(e, source, href, segment));
+      previousPrompt = result.catch(() => {});
+      pendingPrompts.set(href, result.finally(() => pendingPrompts.delete(href)));
+    }
+    return pendingPrompts.get(href);
   };
 
   console.info('MyGet Instance', myGet);
@@ -517,14 +653,14 @@ const run = async (div, picked, button) => {
         document.title = 'Downloading ' + div.entry.url;
         await download([{
           uri: div.entry.url
-        }], file);
+        }], file, '', div.entry);
       }
       else {
         document.title = 'Parsing M3U8 manifest ...';
         document.body.dataset.mode = 'parse';
         await parse(div.entry.url, file, undefined, undefined, (segments, file, codec) => {
           document.title = 'Downloading ' + segments[0].base;
-          return download(segments, file, codec);
+          return download(segments, file, codec, div.entry);
         });
       }
     }
@@ -568,6 +704,56 @@ document.getElementById('hrefs').onsubmit = async e => {
 
   // dispatch on the stable action (button.value may be localized)
   const action = button.dataset.action;
+
+  if (action === 'resume') {
+    const previousMode = document.body.dataset.mode;
+    document.body.dataset.mode = 'prepare';
+    let started = false;
+    let done = false;
+    try {
+      const file = await pickSaveFile(helper.options(div));
+      if (file.opfsStaged) {
+        self.removeOPFSFile?.(file);
+        throw Error('Resumable downloads require access to a local file.');
+      }
+      started = true;
+      for (const callback of events.before) {
+        await callback(div.entry);
+      }
+      document.body.dataset.mode = 'download';
+      document.title = 'Starting resumable download…';
+      progress.removeAttribute('value');
+      await resumeDownload(div.entry.url, file, (offset, total) => {
+        progress.max = total;
+        progress.value = offset;
+        document.title = `${(offset / total * 100).toFixed(1)}% saved`;
+      });
+      done = true;
+      div.classList.remove('error');
+      div.classList.add('done');
+      document.body.dataset.mode = 'done';
+      document.title = 'Done. Media is ready!';
+    }
+    catch (e) {
+      if (!started && e.name === 'AbortError') {
+        document.body.dataset.mode = previousMode;
+      }
+      else {
+        div.classList.remove('done');
+        div.classList.add('error');
+        error(e);
+        self.notify(e.message, 8000);
+      }
+    }
+    finally {
+      if (started) {
+        for (const callback of events.after) {
+          callback(done, true);
+        }
+      }
+    }
+    return;
+  }
 
   // queue: pick the location now; the download continues once Start is pressed
   if (action === 'queue') {

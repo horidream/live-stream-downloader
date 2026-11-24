@@ -27,6 +27,7 @@
       <input type="button" data-id="copy" value="Copy" title="Copy the media link to the clipboard">
       <input type="submit" data-id="queue" data-action="queue" value="Queue" title="Queue this job: pick a location now, then Start or Cancel Queue later. Double ESC cancels all queued items">
       <input type="submit" data-id="download" data-action="download" value="Download" title="Download this job now: pick a location and start immediately">
+      <input type="submit" data-id="resume" data-action="resume" value="Resumable" hidden title="Start or resume a direct download with saved progress">
     </label>
   </template>
   <div id="intro">
@@ -143,6 +144,7 @@ The search pattern is a RegExp. For instance, <\s, _> replaces all spaces in the
   <script type="text/javascript" src="extract.js"></script>
   <script type="text/javascript" src="parse.js"></script>
   <script type="text/javascript" src="build.js"></script>
+  <script type="text/javascript" src="resume.js"></script>
   <script type="text/javascript" src="index.js"></script>
   <!-- Plugins -->
   <!-- <script type="text/javascript" src="plugins/codec.js"></script> -->

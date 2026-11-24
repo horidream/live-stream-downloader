@@ -204,7 +204,7 @@ body:not([data-mode=empty]) #intro {
 }
 #hrefs {
   display: grid;
-  grid-template-columns: min-content min-content min-content repeat(2, min-content) 1fr repeat(4, min-content);
+  grid-template-columns: min-content min-content min-content repeat(2, min-content) 1fr repeat(5, min-content);
   grid-gap: 2px 10px;
   align-items: center;
   overflow: hidden;
@@ -378,4 +378,9 @@ body[data-mode="download"] #hrefs input[type="submit"] {
 
 .contents {
   display: contents;
+}
+
+#hrefs [data-id=resume][hidden] {
+  display: block;
+  visibility: hidden;
 }

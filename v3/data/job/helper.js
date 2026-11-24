@@ -52,10 +52,11 @@
         root.querySelector('p').textContent = msg;
         root.dataset.mode = confirm ? 'confirm' : 'prompt';
 
-        root.querySelector('[name=value]').required = confirm;
-        root.querySelector('[name=value]').value = buttons.value;
-        root.querySelector('[name=value]').select();
-        root.querySelector('[name=value]').type = isNaN(buttons.value) ? 'text' : 'number';
+        const input = root.querySelector('[name=value]');
+        input.required = confirm;
+        input.type = buttons.value !== '' && !isNaN(buttons.value) ? 'number' : 'text';
+        input.value = buttons.value;
+        input.select();
         root.querySelector('[value=default]').textContent = buttons.ok;
         root.querySelector('[value=cancel]').textContent = buttons.no;
         [...root.querySelectorAll('[value=extra]')].forEach((e, n) => {

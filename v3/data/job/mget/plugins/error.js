@@ -125,7 +125,7 @@ class EGet extends MyGet {
           throw e;
         }
         else if (counter > options['error-tolerance'] || broken(response?.status)) {
-          const href = await options['error-handler'](e, 'BROKEN_PIPE', request.url);
+          const href = await options['error-handler'](e, 'BROKEN_PIPE', request.url, extra?.segment);
           if (href) {
             request = new Request(href, request);
             if (extra.segment) {
@@ -162,6 +162,29 @@ class EGet extends MyGet {
         let active = true;
         let start = 0;
         let end;
+        let confirmedRefresh = false;
+        let refreshAttempted = false;
+        const etag = target.headers.get('ETag');
+        const resourceSize = (response, range) => Number(range ? range[3] :
+          response.status === 200 && response.headers.get('Content-Length'));
+        const contentRange = response => /^bytes (\d+)-(\d+)\/(\d+)$/.exec(
+          response.headers.get('Content-Range')
+        );
+        const total = resourceSize(target, contentRange(target));
+        const encoded = response => {
+          const encoding = response.headers.get('Content-Encoding');
+          return encoding && encoding.toLowerCase() !== 'identity';
+        };
+        const validateRefresh = candidate => {
+          const range = contentRange(candidate);
+          const original = new URL(target.url);
+          const replacement = new URL(candidate.url);
+          return candidate.status === 206 && range &&
+            original.origin === replacement.origin && original.pathname === replacement.pathname &&
+            candidate.headers.get('ETag') === etag && !encoded(candidate) &&
+            Number(range[1]) === start && Number(range[2]) === (end ?? total - 1) &&
+            resourceSize(candidate, range) === total;
+        };
         if (request.headers.has('Range')) {
           const range = request.headers.get('Range');
           const [ss, se] = range.split('=')[1].split('-');
@@ -180,6 +203,7 @@ class EGet extends MyGet {
             return;
           }
 
+          clearTimeout(timeout.controller.id);
           const counter = errors.get(request.url) ?? 0;
           console.info('pipe is broken :: ', e.message, `#${counter}`);
 
@@ -190,14 +214,18 @@ class EGet extends MyGet {
             if (offset) {
               start += offset;
               offset = 0;
-              request.headers.set('Range', 'bytes=' + start + '-' + (end || ''));
+              request.headers.set('Range', 'bytes=' + start + '-' + (end ?? ''));
             }
 
             response = await native();
             if (!response.ok) {
               throw Error('STATUS_' + response.status);
             }
-            if (offset && response.status !== 206) {
+            if (confirmedRefresh && !validateRefresh(response)) {
+              await response.body?.cancel();
+              throw Error('REFRESHED_RANGE_MISMATCH');
+            }
+            if (request.headers.has('Range') && response.status !== 206) {
               throw Error('BROKEN_PIPE_NOT_RANGABLE');
             }
 
@@ -209,11 +237,48 @@ class EGet extends MyGet {
             errors.set(request.url, counter + 1);
 
             // if server returns 403 or 404 error, there is no need to retry
-            if (counter > options['error-tolerance'] || broken(response?.status)) {
+            if (counter > options['error-tolerance'] || broken(response?.status) ||
+              e.message === 'REFRESHED_RANGE_MISMATCH') {
+              if (response?.status === 403 && !refreshAttempted && options['refresh-url'] &&
+                request.headers.has('Range') && /^"[^"]*"$/.test(etag) &&
+                Number.isSafeInteger(total) && total > start && !encoded(target)) {
+                refreshAttempted = true;
+                const previousRequest = request;
+                try {
+                  const href = await options['refresh-url'](previousRequest.url, extra?.segment);
+                  if (href && href !== previousRequest.url && active && !params?.signal?.aborted) {
+                    request = new Request(new URL(href), previousRequest);
+                    request.headers.set('If-Match', etag);
+                    const pending = native();
+                    const timer = setTimeout(() => timeout.controller.abort(Error('NO_INIT_TIMEOUT')),
+                      timeout.delay.initial);
+                    const candidate = await Promise.resolve(pending).finally(() => clearTimeout(timer));
+                    if (validateRefresh(candidate)) {
+                      response = candidate;
+                      confirmedRefresh = true;
+                      reader = response.body.getReader();
+                      pump();
+                      return;
+                    }
+                    await candidate.body?.cancel();
+                  }
+                }
+                catch (error) {
+                  console.info('Automatic media URL refresh failed', error);
+                }
+                request = previousRequest;
+              }
+              if (!active || params?.signal?.aborted) {
+                return;
+              }
               try {
-                const href = await options['error-handler'](e, 'BROKEN_PIPE', request.url);
+                const href = await options['error-handler'](e, 'BROKEN_PIPE', request.url, extra?.segment);
                 if (href) {
                   args[0] = request = new Request(href, request);
+                  if (confirmedRefresh) {
+                    request.headers.delete('If-Match');
+                    confirmedRefresh = false;
+                  }
                   if (extra.segment) {
                     extra.segment.uri = href;
                   }
@@ -248,8 +313,8 @@ class EGet extends MyGet {
           return reader.read().then(({done, value}) => {
             if (done) {
               // what if server returns done but the range is not full-field
-              if (response.ok && end) {
-                if (start + offset < end) {
+              if (response.ok && end !== undefined) {
+                if (start + offset <= end) {
                   recover(Error('SMALL_SEGMENT'));
                   return;
                 }
@@ -264,8 +329,8 @@ class EGet extends MyGet {
             errors.set(request.url, 0);
 
             // what if server returns more data than needed
-            if (end) {
-              if (start + offset + value.byteLength + 1 > end) {
+            if (end !== undefined) {
+              if (start + offset + value.byteLength > end + 1) {
                 const v = value.slice(0, end - start - offset + 1);
                 offset += v.byteLength;
 
