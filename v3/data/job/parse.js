@@ -1,8 +1,9 @@
 /* global m3u8Parser, mpdParser */
 
 // eslint-disable-next-line no-unused-vars
-const parse = async (manifest, file, href, codec, next) => {
+const parse = async (manifest, file, href, codec, next, hlsResume) => {
   console.info('Parsing', href || manifest);
+  const playlistURL = hlsResume ? manifest : undefined;
 
   // data uri
   if (manifest.startsWith('data:')) {
@@ -31,7 +32,7 @@ const parse = async (manifest, file, href, codec, next) => {
     }
 
     // what if manifest is a media
-    if (!uri.href.includes('.mpd') && !uri.href.includes('.m3u8')) {
+    if (!hlsResume && !uri.href.includes('.mpd') && !uri.href.includes('.m3u8')) {
       const r = await fetch(uri.href);
       const type = r.headers.get('Content-Type');
       if (type) {
@@ -44,18 +45,22 @@ const parse = async (manifest, file, href, codec, next) => {
       }
     }
 
-    manifest = await fetch(uri.href).then(r => {
+    manifest = await fetch(uri.href, hlsResume ? {credentials: 'include', cache: 'no-store'} : undefined).then(r => {
       if (r.ok) {
-        href = uri.href;
+        href = hlsResume && r.url ? r.url : uri.href;
         return r.text();
       }
       throw Error('FAILED_TO_FETCH_' + r.status);
     });
   }
 
+  if (hlsResume && !/^#EXTM3U(?:\s|$)/.test(manifest.trimStart())) {
+    throw Error('The selected stream did not return an HLS playlist.');
+  }
+
   let parser;
 
-  if (href && (href.includes('.mpd')) || (manifest.includes('<MPD'))) {
+  if (!hlsResume && (href?.includes('.mpd') || manifest.includes('<MPD'))) {
     parser = {
       manifest: mpdParser.parse(manifest, {
         manifestUri: href
@@ -96,6 +101,9 @@ const parse = async (manifest, file, href, codec, next) => {
   }
 
   if (playlists.length) {
+    if (hlsResume === 'media') {
+      throw Error('The saved stream no longer points to an HLS media playlist.');
+    }
     const {quality} = await chrome.storage.local.get({
       quality: 'selector'
     });
@@ -183,6 +191,10 @@ const parse = async (manifest, file, href, codec, next) => {
 
     const playlist = playlists[Number(n)];
     if (playlist) {
+      if (hlsResume) {
+        const url = new URL(playlist.resolvedUri || playlist.uri, href);
+        return parse(url.href, file, undefined, playlist.attributes?.CODECS, next, 'media');
+      }
       if (playlist.segments && playlist.segments.length) {
         parser.manifest.segments = playlist.segments;
       }
@@ -216,7 +228,7 @@ const parse = async (manifest, file, href, codec, next) => {
     return next(segments.map(segment => {
       segment.base = href;
       return segment;
-    }), file, codec);
+    }), file, codec, parser.manifest, playlistURL);
   }
   else {
     throw Error('No_SEGMENT_DETECTED');

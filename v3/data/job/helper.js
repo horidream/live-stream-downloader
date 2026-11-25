@@ -104,6 +104,9 @@
 
 const helper = {};
 
+helper.hls = ({meta, entry}) => meta.ext === 'm3u8' ||
+  /\.m3u8|format=m3u8/i.test(entry.url);
+
 /* is this link downloadable or we need to parse it first */
 helper.downloadable = ({meta, entry}) => {
   return meta.ext !== 'txt' &&

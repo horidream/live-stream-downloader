@@ -239,7 +239,8 @@ const addEntries = async entries => {
     div.meta = meta;
     div.dataset.blocked = entry.blocked?.value || false;
     clone.querySelector('[data-id=resume]').hidden = !(
-      self.showOpenFilePicker && navigator.locks && /^https?:/.test(entry.url) && helper.downloadable(div)
+      self.showDirectoryPicker && navigator.locks && /^https?:/.test(entry.url) &&
+      (helper.hls(div) || helper.downloadable(div))
     );
 
     if (entry.blocked?.value) {

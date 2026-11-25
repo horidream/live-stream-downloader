@@ -17,7 +17,7 @@
     Homepage: https://webextension.org/listing/hls-downloader.html
 */
 
-/* global parse, MyGet, network, extract, helper, addEntries, resumeDownload, m3u8Parser */
+/* global parse, MyGet, network, extract, helper, addEntries, resumeDownload, resumeHLS, m3u8Parser */
 
 const args = new URLSearchParams(location.search);
 
@@ -711,11 +711,15 @@ document.getElementById('hrefs').onsubmit = async e => {
     let started = false;
     let done = false;
     try {
-      const file = await pickSaveFile(helper.options(div));
-      if (file.opfsStaged) {
-        self.removeOPFSFile?.(file);
-        throw Error('Resumable downloads require access to a local file.');
-      }
+      const {suggestedName} = helper.options(div);
+      // The Save picker can truncate an existing file before the checkpoint is validated.
+      const name = await self.prompt(
+        'Enter a filename, then choose its folder. To resume, use the same filename and folder.',
+        {ok: 'Choose Folder', no: 'Cancel', value: suggestedName || ''},
+        true
+      );
+      const folder = await self.showDirectoryPicker({id: 'resumable-downloads', mode: 'readwrite'});
+      const file = await folder.getFileHandle(name, {create: true});
       started = true;
       for (const callback of events.before) {
         await callback(div.entry);
@@ -723,7 +727,8 @@ document.getElementById('hrefs').onsubmit = async e => {
       document.body.dataset.mode = 'download';
       document.title = 'Starting resumable download…';
       progress.removeAttribute('value');
-      await resumeDownload(div.entry.url, file, (offset, total) => {
+      const resume = helper.hls(div) ? resumeHLS : resumeDownload;
+      await resume(div.entry.url, file, (offset, total) => {
         progress.max = total;
         progress.value = offset;
         document.title = `${(offset / total * 100).toFixed(1)}% saved`;
@@ -735,7 +740,7 @@ document.getElementById('hrefs').onsubmit = async e => {
       document.title = 'Done. Media is ready!';
     }
     catch (e) {
-      if (!started && e.name === 'AbortError') {
+      if (e.name === 'AbortError' || e.message === 'USER_ABORT') {
         document.body.dataset.mode = previousMode;
       }
       else {
