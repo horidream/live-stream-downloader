@@ -17,7 +17,7 @@
     Homepage: https://webextension.org/listing/hls-downloader.html
 */
 
-/* global parse, MyGet, network, extract, helper, addEntries, resumeDownload, resumeHLS, m3u8Parser */
+/* global parse, MyGet, network, extract, helper, addEntries, renderResume, resumeFile, runResumable, withCheckpoint, m3u8Parser */
 
 const args = new URLSearchParams(location.search);
 
@@ -546,6 +546,9 @@ const setQueued = (div, queued) => {
     delete download.dataset.label;
     delete q.dataset.label;
     download.dataset.action = 'download';
+    if (div.resumeKey) {
+      renderResume(div);
+    }
     q.dataset.action = 'queue';
   }
 };
@@ -781,6 +784,9 @@ const run = async (div, picked, button) => {
 
   button.value = label;
   div.dataset.active = false;
+  if (div.resumeKey) {
+    renderResume(div);
+  }
 };
 
 document.getElementById('hrefs').onsubmit = async e => {
@@ -790,6 +796,8 @@ document.getElementById('hrefs').onsubmit = async e => {
 
   // dispatch on the stable action (button.value may be localized)
   const action = button.dataset.action;
+  const saved = div.saved;
+  button.closest('.download-menu')?.hidePopover();
 
   /* a running batch (Download Selected / Start Queue Download, tools.js) owns
      the submit buttons: manual queue/start/download presses would interleave
@@ -801,29 +809,33 @@ document.getElementById('hrefs').onsubmit = async e => {
   if (isBatchClick) {
     delete self.nextDownloadButton;
   }
-  if (((action === 'resume' || action === 'start' || action === 'queue') &&
-    (self.queueRunning || self.downloadAllRunning)) ||
-    (action === 'download' &&
-      (self.queueRunning || (self.downloadAllRunning && !isBatchClick)))) {
-    self.notify('Please wait for the current batch to finish.');
+  if (action !== 'cancel' && !isBatchClick &&
+    (self.queueRunning || self.downloadAllRunning || ['prepare', 'download'].includes(document.body.dataset.mode))) {
+    self.notify('Please wait for the current download to finish.');
     return;
   }
 
-  if (action === 'resume') {
+  if (queue.has(div) && action !== 'start' && action !== 'cancel') {
+    return;
+  }
+  if (action === 'forget') {
+    if (saved && confirm('Forget saved progress for “' + saved.name + '”? The partial file will stay on disk.')) {
+      try {
+        await withCheckpoint(div, saved);
+      }
+      catch (e) {
+        self.notify(e.message, 8000);
+      }
+    }
+    return;
+  }
+  if (action === 'resume' || action === 'locate' || (action === 'download' && saved && !isBatchClick)) {
     const previousMode = document.body.dataset.mode;
     document.body.dataset.mode = 'prepare';
     let started = false;
     let done = false;
     try {
-      const {suggestedName} = helper.options(div);
-      // The Save picker can truncate an existing file before the checkpoint is validated.
-      const name = await self.prompt(
-        'Enter a filename, then choose its folder. To resume, use the same filename and folder.',
-        {ok: 'Choose Folder', no: 'Cancel', value: suggestedName || ''},
-        true
-      );
-      const folder = await self.showDirectoryPicker({id: 'resumable-downloads', mode: 'readwrite'});
-      const file = await folder.getFileHandle(name, {create: true});
+      const file = await resumeFile(div, saved, action === 'locate');
       started = true;
       for (const callback of events.before) {
         await callback(div.entry);
@@ -831,8 +843,7 @@ document.getElementById('hrefs').onsubmit = async e => {
       document.body.dataset.mode = 'download';
       document.title = 'Starting resumable download…';
       progress.removeAttribute('value');
-      const resume = helper.hls(div) ? resumeHLS : resumeDownload;
-      await resume(div.entry.url, file, (offset, total) => {
+      await runResumable(div, saved, file, (offset, total) => {
         progress.max = total;
         progress.value = offset;
         document.title = `${(offset / total * 100).toFixed(1)}% saved`;
@@ -965,5 +976,5 @@ document.getElementById('hrefs').onsubmit = async e => {
     return;
   }
 
-  run(div, null, button);
+  run(div, null, div.querySelector('[data-id=download]'));
 };

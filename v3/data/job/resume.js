@@ -1,11 +1,11 @@
-/* global chrome, parse */
+/* global parse */
 
 const resumeDigest = async blob => {
   const hash = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
   return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('');
 };
 
-const resumeDownload = async (url, handle, onProgress) => {
+const resumeDownload = async (url, handle, onProgress, state, persist) => {
   const chunkSize = 32 * 1024 * 1024;
 
   // Serialize access even when two jobs choose the same filename in different tabs.
@@ -14,11 +14,10 @@ const resumeDownload = async (url, handle, onProgress) => {
       throw Error('A resumable download with this filename is already running.');
     }
 
-    const key = 'resume:' + await resumeDigest(new Blob([JSON.stringify([url, handle.name])]));
-    let state = (await chrome.storage.local.get(key))[key];
     const save = async updates => {
-      state = {...state, ...updates};
-      await chrome.storage.local.set({[key]: state});
+      const next = {...state, ...updates};
+      await persist(next);
+      state = next;
     };
 
     let file = await handle.getFile();
@@ -72,7 +71,7 @@ const resumeDownload = async (url, handle, onProgress) => {
 
       const chunk = await response.blob();
       if (chunk.size !== last - offset + 1) {
-        throw Error('The received byte range was incomplete. Select Resumable to retry.');
+        throw Error('The received byte range was incomplete. Retry from the Download menu.');
       }
       const hash = await resumeDigest(chunk);
       if (!state) {
@@ -94,7 +93,6 @@ const resumeDownload = async (url, handle, onProgress) => {
       offset = state.offset;
       onProgress(offset, total);
     }
-    await chrome.storage.local.remove(key);
   });
 };
 
@@ -119,28 +117,27 @@ const fetchHLSResource = async ({url, range}) => {
   if ((!range && response.status !== 200) ||
     (range && (response.status !== 206 || !expected.test(contentRange)))) {
     await response.body?.cancel();
-    throw Error(`Could not fetch an HLS resource (HTTP ${response.status}). Select Resumable to retry.`);
+    throw Error(`Could not fetch an HLS resource (HTTP ${response.status}). Retry from the Download menu.`);
   }
   const blob = await response.blob();
   if (!blob.size || (range && blob.size !== range.length)) {
-    throw Error('An HLS resource was incomplete. Select Resumable to retry.');
+    throw Error('An HLS resource was incomplete. Retry from the Download menu.');
   }
   return blob;
 };
 
-const resumeHLS = async (url, handle, onProgress) => {
+const resumeHLS = async (url, handle, onProgress, state, persist) => {
   await navigator.locks.request('resumable-file:' + handle.name, {ifAvailable: true}, async lock => {
     if (!lock) {
       throw Error('A resumable download with this filename is already running.');
     }
 
-    const key = 'resume-hls:' + await resumeDigest(new Blob([JSON.stringify([url, handle.name])]));
-    let state = (await chrome.storage.local.get(key))[key];
     const save = async updates => {
       const next = {...state, ...updates};
-      await chrome.storage.local.set({[key]: next});
+      await persist(next);
       state = next;
     };
+
     let file = await handle.getFile();
     if (!state && file.size) {
       throw Error('Choose a new empty file or the original file from a resumable download.');
@@ -200,10 +197,13 @@ const resumeHLS = async (url, handle, onProgress) => {
       throw Error('The saved HLS playlist has changed. The partial file was preserved.');
     }
     if (!state) {
-      await save({playlist, fingerprint, index: 0, offset: 0, modified: file.lastModified, lastStart: 0,
+      await save({playlist, fingerprint, total: resources.length, index: 0, offset: 0, modified: file.lastModified, lastStart: 0,
         lastHash: await resumeDigest(new Blob()), pending: null});
     }
 
+    if (!state.total) {
+      await save({total: resources.length});
+    }
     onProgress(state.index, resources.length);
     let cachedKey;
     let cryptoKey;
@@ -248,6 +248,5 @@ const resumeHLS = async (url, handle, onProgress) => {
       await save({...pending, modified: file.lastModified, pending: null});
       onProgress(state.index, resources.length);
     }
-    await chrome.storage.local.remove(key);
   });
 };

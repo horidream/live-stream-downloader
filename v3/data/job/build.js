@@ -1,4 +1,4 @@
-/* global MyGet, args, tabId */
+/* global MyGet, args, tabId, setupResume */
 
 const response = ({url, responseHeaders = []}) => {
   const headers = new Headers();
@@ -251,10 +251,7 @@ const addEntries = async entries => {
     div.entry = entry;
     div.meta = meta;
     div.dataset.blocked = entry.blocked?.value || false;
-    clone.querySelector('[data-id=resume]').hidden = !(
-      self.showDirectoryPicker && navigator.locks && /^https?:/.test(entry.url) &&
-      (helper.hls(div) || helper.downloadable(div))
-    );
+    setupResume(div).catch(console.warn);
 
     if (entry.blocked?.value) {
       clone.querySelector('input[data-id="copy"]').disabled = true;

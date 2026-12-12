@@ -204,7 +204,7 @@ body:not([data-mode=empty]) #intro {
 }
 #hrefs {
   display: grid;
-  grid-template-columns: min-content min-content min-content repeat(2, min-content) 1fr repeat(5, min-content);
+  grid-template-columns: min-content min-content min-content repeat(2, min-content) 1fr repeat(4, min-content);
   grid-gap: 2px 10px;
   align-items: center;
   overflow: hidden;
@@ -238,7 +238,7 @@ body:not([data-mode=empty]) #intro {
   color: var(--fg-green);
   justify-self: center;
 }
-#hrefs input[type=submit]:not(:last-child),
+#hrefs .entry > input[type=submit],
 #hrefs input[type=button]:not(:last-child) {
   margin-right: -8px;
 }
@@ -380,7 +380,44 @@ body[data-mode="download"] #hrefs input[type="submit"] {
   display: contents;
 }
 
-#hrefs [data-id=resume][hidden] {
-  display: block;
-  visibility: hidden;
+#hrefs .download-actions {
+  display: flex;
+  align-self: stretch;
+}
+.download-actions [data-id=download] {
+  flex: 1 0 auto;
+  min-width: max-content;
+}
+.download-actions [data-id=options] {
+  flex-shrink: 0;
+  border-left: 0;
+  padding-inline: 6px;
+}
+.download-actions:has([data-action=start]) [data-id=options] {
+  display: none;
+}
+body:is([data-mode=prepare], [data-mode=download]) [data-id=options] {
+  pointer-events: none;
+  opacity: var(--disabled);
+}
+.download-menu {
+  inset: auto;
+  margin: 0;
+  padding: 3px;
+  border: 1px solid #aaa;
+  box-shadow: 0 3px 10px #0002;
+}
+.download-menu:popover-open {
+  display: grid;
+}
+.download-menu input {
+  height: auto;
+  padding: 7px 10px;
+  text-align: left;
+  border: none;
+  background: white;
+  box-shadow: none;
+}
+.download-menu input:is(:hover, :focus-visible) {
+  background: #e8f0fe;
 }
