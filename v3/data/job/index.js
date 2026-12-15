@@ -115,7 +115,7 @@ const error = e => {
   document.body.dataset.mode = 'error';
 };
 
-const download = async (segments, file, codec = '', sourceEntry) => {
+const download = async (segments, file, codec = '', sourceEntry, playlistURL) => {
   document.body.dataset.mode = 'download';
   progress.value = 0;
 
@@ -222,6 +222,64 @@ ${timingObjects.map(([id, a]) => {
     'error-tolerance': MyGet.OPTIONS['error-tolerance']
   }));
 
+  const readPlaylist = async url => {
+    const response = await fetch(url, {
+      credentials: 'include',
+      cache: 'no-store',
+      signal: myGet.controller.signal
+    });
+    if (!response.ok) {
+      return;
+    }
+    const manifest = await response.text();
+    if (!manifest.startsWith('#EXTM3U')) {
+      return;
+    }
+    const parser = new m3u8Parser.Parser();
+    parser.push(manifest);
+    parser.end();
+    return {manifest: parser.manifest, base: response.url};
+  };
+
+  const findSegmentURL = (playlist, matches) => {
+    for (const item of playlist?.manifest.segments || []) {
+      for (const media of [item, item.map].filter(Boolean)) {
+        const url = myGet.link({...media, base: playlist.base});
+        if (matches(url, media, item)) {
+          return url;
+        }
+      }
+    }
+  };
+
+  const resolvePlaylistRetry = async (url, href, segment, loadPlaylist = readPlaylist) => {
+    const requested = new URL(url);
+    if (!['http:', 'https:'].includes(requested.protocol)) {
+      return;
+    }
+    let playlist = await loadPlaylist(requested.href);
+    if (playlist?.manifest.playlists?.length) {
+      const path = new URL(segment.base).pathname;
+      const variants = playlist.manifest.playlists.map(variant =>
+        myGet.link({...variant, base: playlist.base})
+      ).filter(url => new URL(url).pathname === path);
+      playlist = variants.length === 1 ? await loadPlaylist(variants[0]) : undefined;
+    }
+    const path = new URL(href).pathname;
+    return findSegmentURL(playlist, (url, media, item) => {
+      if (new URL(url).pathname !== path || media.byterange?.offset !== segment.byterange?.offset ||
+        media.byterange?.length !== segment.byterange?.length) {
+        return false;
+      }
+      if (!segment.key || !item.key) {
+        return !segment.key && !item.key;
+      }
+      return segment.key.method === item.key.method &&
+        String(segment.key.iv) === String(item.key.iv) &&
+        new URL(segment.key.uri, segment.base).href === new URL(item.key.uri, playlist.base).href;
+    });
+  };
+
   const sourcePage = args.get('href');
   if (tabId && sourceEntry && /^https?:/.test(sourceEntry.url) && /^https?:/.test(sourcePage)) {
     let refresh;
@@ -263,24 +321,6 @@ ${timingObjects.map(([id, a]) => {
         if (!segment?.base || segment.key) {
           return;
         }
-        const readPlaylist = async url => {
-          const response = await fetch(url, {
-            credentials: 'include',
-            cache: 'no-store',
-            signal: myGet.controller.signal
-          });
-          if (!response.ok) {
-            return;
-          }
-          const manifest = await response.text();
-          if (!manifest.startsWith('#EXTM3U')) {
-            return;
-          }
-          const parser = new m3u8Parser.Parser();
-          parser.push(manifest);
-          parser.end();
-          return {manifest: parser.manifest, base: response.url};
-        };
         const selected = entries.find(entry => samePath(entry.url, segment.base));
         let playlist;
         if (selected) {
@@ -298,16 +338,7 @@ ${timingObjects.map(([id, a]) => {
             }
           }
         }
-        if (playlist) {
-          for (const item of playlist.manifest.segments || []) {
-            for (const media of [item, item.map].filter(Boolean)) {
-              const candidate = myGet.link({...media, base: playlist.base});
-              if (candidate !== href && samePath(candidate, href)) {
-                return candidate;
-              }
-            }
-          }
-        }
+        return findSegmentURL(playlist, url => url !== href && samePath(url, href));
       };
 
       const observed = await find(await readEntries());
@@ -339,6 +370,18 @@ ${timingObjects.map(([id, a]) => {
     };
   }
 
+  // Share one reload across workers, with one automatic retry per segment.
+  const reloadedPlaylists = new Map();
+  const playlistRetries = new WeakMap();
+  const reloadPlaylist = url => {
+    if (!reloadedPlaylists.has(url)) {
+      reloadedPlaylists.set(url, readPlaylist(url).catch(error => {
+        console.info('Could not reload the original HLS playlist', error);
+      }));
+    }
+    return reloadedPlaylists.get(url);
+  };
+
   // Let the user confirm a replacement when automatic verification cannot complete.
   const pendingPrompts = new Map();
   let previousPrompt = Promise.resolve();
@@ -346,14 +389,42 @@ ${timingObjects.map(([id, a]) => {
     if (myGet.controller.signal.aborted) {
       return;
     }
+    const message = `Connection to the server is broken (${source} -> ${e.message})!`;
+    if (playlistURL && segment?.base) {
+      let value = playlistURL;
+      let instructions = 'Update the HLS playlist URL to retry the failed segment.';
+      while (!myGet.controller.signal.aborted) {
+        const selected = await self.prompt(message + '\n\n' + instructions, {
+          ok: 'Retry',
+          no: 'Cancel',
+          extra: ['Edit Segment URL'],
+          value
+        }, true);
+        if (selected === 'extra-0') {
+          break;
+        }
+        value = selected;
+        try {
+          const replacement = await resolvePlaylistRetry(value, href, segment);
+          if (replacement) {
+            return replacement;
+          }
+        }
+        catch (error) {
+          console.info('Could not reload the HLS playlist', error);
+        }
+        instructions = 'Could not find the failed segment in that playlist. Check the playlist URL or edit the segment URL.';
+      }
+      if (myGet.controller.signal.aborted) {
+        return;
+      }
+    }
     const refreshed = e.message === 'STATUS_403' && href &&
       await myGet.options['refresh-url']?.(href, segment);
     const instructions = refreshed ?
       'A fresh URL was found in the original tab. Check that it is the same media, then click Retry.' :
       'Use the box below to update the URL';
-    return self.prompt(`Connection to the server is broken (${source} -> ${e.message})!
-
-${instructions}`, {
+    return self.prompt(message + '\n\n' + instructions, {
       ok: 'Retry',
       no: 'Cancel',
       value: refreshed || href || ''
@@ -370,7 +441,20 @@ ${instructions}`, {
     });
   };
 
-  myGet.options['error-handler'] = (e, source, href, segment) => {
+  myGet.options['error-handler'] = async (e, source, href, segment, resuming) => {
+    if (playlistURL && segment?.base && !myGet.controller.signal.aborted) {
+      if (!playlistRetries.has(segment)) {
+        const retry = resolvePlaylistRetry(playlistURL, href, segment, reloadPlaylist).catch(error => {
+          console.info('Could not resolve the failed segment in the original HLS playlist', error);
+        }).finally(() => playlistRetries.set(segment, undefined));
+        playlistRetries.set(segment, retry);
+      }
+      const replacement = await playlistRetries.get(segment);
+      // A different URL may serve different bytes from those already written.
+      if (replacement && (!resuming || replacement === href) && !myGet.controller.signal.aborted) {
+        return replacement;
+      }
+    }
     if (!pendingPrompts.has(href)) {
       const result = previousPrompt.then(() => confirmRetry(e, source, href, segment));
       previousPrompt = result.catch(() => {});
@@ -740,7 +824,8 @@ const run = async (div, picked, button) => {
         document.body.dataset.mode = 'parse';
         await parse(div.entry.url, file, undefined, undefined, (segments, file, codec) => {
           document.title = 'Downloading ' + segments[0].base + queueLabel;
-          return download(segments, file, codec, div.entry);
+          const playlistURL = helper.hls(div) && /^https?:/.test(div.entry.url) ? div.entry.url : undefined;
+          return download(segments, file, codec, div.entry, playlistURL);
         });
       }
     }

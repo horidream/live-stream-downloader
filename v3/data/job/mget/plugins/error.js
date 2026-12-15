@@ -294,7 +294,7 @@ class EGet extends MyGet {
                 return;
               }
               try {
-                const href = await options['error-handler'](e, 'BROKEN_PIPE', request.url, extra?.segment);
+                const href = await options['error-handler'](e, 'BROKEN_PIPE', request.url, extra?.segment, true);
                 if (href) {
                   args[0] = request = new Request(href, request);
                   if (confirmedRefresh) {
